@@ -46,6 +46,9 @@ public:
         : mEncoder(std::move(full)), mBlocks(checkedFull().make_workspace())
     {}
 
+    // Reseed in place when the size and noise mode match; otherwise rebuild.
+    // A rebuild keeps the existing code's bank seed, so a worker-specific bank
+    // stays on the same bank (and in step with its peer) across size changes.
     static void prepare(std::optional<SpinCode>& code, u64 requested, block seed, SdNoiseDistribution noise) {
         const spin::CodeSeed next{ seed.get<u64>(0), seed.get<u64>(1) };
         if (code && code->messageSize() == messageSize(requested) &&
@@ -58,7 +61,9 @@ public:
             if (spec.route_seed == next.route && spec.inner_seed == next.inner)
                 return;
         }
-        code.emplace(requested, seed, noise);
+        const u64 bankSeed = code ? code->encoder().setup_options().bank_seed
+                                  : spin::SetupOptions{}.bank_seed;
+        code.emplace(requested, seed, noise, bankSeed);
     }
 
     u64 messageSize() const { return encoder().message_size(); }

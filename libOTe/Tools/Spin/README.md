@@ -15,7 +15,7 @@ SPIN adds no Silent VOLE profile.
 
 ## Dependency and platforms
 
-SPIN 0.4.2 needs CMake 3.20+ and a little-endian target. It runs on every CPU:
+SPIN 0.4.3 needs CMake 3.20+ and a little-endian target. It runs on every CPU:
 SPIN picks AVX-512, AVX2+GFNI or AVX2 kernels on x86-64, NEON on AArch64
 (including Apple silicon), and a portable C++ kernel elsewhere, all computing
 the same map. `ENABLE_SPIN` defaults on with Silent OT or Silent VOLE; explicit
