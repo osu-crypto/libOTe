@@ -68,8 +68,9 @@ int spinOtBenchmark(CLP& cmd) {try {
     const bool paired=cmd.isSet("paired"),streaming=cmd.isSet("nt"),
         readOutput=cmd.isSet("consume"),regular=cmd.isSet("regular");
     if(exponent<13 || exponent>24 || !trials || !(trials&1))
-        throw std::invalid_argument("-spinOtBench [-logN 13..24] [-trials odd] [-paired] [-nt] [-consume] [-regular] [-check]");
-    const u64 k=1ull<<exponent;
+        throw std::invalid_argument("-spinOtBench [-logN 13..24 | -k n] [-trials odd] [-paired] [-nt] [-consume] [-regular] [-check]");
+    // -k times any request size; non-power-of-two sizes use compact PPRF leaves.
+    const u64 k=cmd.getOr<u64>("k",1ull<<exponent);
     SilentOtExtSender s; SilentOtExtReceiver r;
     PRNG ps(block(1,4)),pr(block(3,7)),bases(block(17,19));
     const block delta=block(345,679);

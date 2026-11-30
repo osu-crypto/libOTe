@@ -641,9 +641,12 @@ namespace osuCrypto
 			const u64 fullLanes = domain / subtreeDomain;
 			const u64 partialSize = domain % subtreeDomain;
 #ifdef OC_ENABLE_VAES
-			// A context can opt in when block copy is assignment and addition is bitwise XOR.
+			// Block copy must be assignment and addition bitwise XOR: true for
+			// CoeffCtxGF2 and its subclasses (as in the full-domain path), and
+			// for any other context that opts in.
 			if constexpr (std::contiguous_iterator<Iter> &&
-				requires { requires CoeffCtx::blockCopyIsTrivialAndAdditionIsXor; })
+				(std::is_base_of_v<CoeffCtxGF2, CoeffCtx> ||
+					requires { requires CoeffCtx::blockCopyIsTrivialAndAdditionIsXor; }))
 			{
 				// The sender and receiver use the same public YMM key schedules.
 				constexpr bool cache = CacheLeafKeys || std::is_same_v<pprfVaes::Key, pprfVaes::YmmKey>;

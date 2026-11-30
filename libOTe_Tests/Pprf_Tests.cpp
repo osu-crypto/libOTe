@@ -167,6 +167,8 @@ void RegularPprf_expandOne_test(const oc::CLP& cmd)
 #endif
 
 	// Check both serialized choices, including the one the receiver never opens.
+	// The expected masks come from the PRNG stream the leaf OTs have always used,
+	// so the direct-AES fast paths stay wire-compatible with older peers.
 	PRNG prng(CCBlock);
 	for (const u64 bytes : { 16, 32 })
 	{
@@ -177,11 +179,18 @@ void RegularPprf_expandOne_test(const oc::CLP& cmd)
 			std::array<u8, 80> actual;
 			prng.get(actual.data(), actual.size());
 			auto expected = actual;
+			for (u64 choice = 0; choice < 2; ++choice)
+			{
+				PRNG stream(keys[1 ^ choice], divCeil(bytes, sizeof(block)));
+				for (u64 i = 0; i < bytes; ++i)
+					expected[offset + choice * bytes + i] ^= stream.get<u8>();
+			}
+			auto single = actual;
 			PRNG masker;
 			for (u64 choice = 0; choice < 2; ++choice)
-				pprf::xorLeafMask({ expected.data() + offset + choice * bytes, bytes }, keys[1 ^ choice], masker);
+				pprf::xorLeafMask({ single.data() + offset + choice * bytes, bytes }, keys[1 ^ choice], masker);
 			pprf::xorSenderLeafMasks({ actual.data() + offset, 2 * bytes }, bytes, keys);
-			if (actual != expected)
+			if (actual != expected || single != expected)
 				throw RTE_LOC;
 		}
 	}

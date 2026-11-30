@@ -22,6 +22,37 @@ jobs:
           ./out/build/linux/frontend/frontend_libOTe -u block_operation
           ./out/build/linux/frontend/frontend_libOTe -u ChosenBaa
 
+  # ENABLE_VAES defaults off, so no other job compiles the VAES kernels. Build
+  # both the 512-bit and 256-bit variants; run the tests only where the runner
+  # has the instructions.
+  build-ubuntu-vaes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        avx512: [ON, OFF]
+    name: build-ubuntu-vaes (AVX-512 ${{ matrix.avx512 }})
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Build libOTe
+        run: python3 build.py --par=4 -DENABLE_ALL_OT=ON -DENABLE_VAES=ON -DENABLE_AVX512=${{ matrix.avx512 }} -DENABLE_MOCK_OT=ON -DCMAKE_BUILD_TYPE=Release
+
+      - name: Unit tests
+        run: |
+          need="vaes avx2"
+          if [ "${{ matrix.avx512 }}" = ON ]; then need="$need avx512f avx512vl avx512bw avx512dq"; fi
+          for f in $need; do
+            if ! grep -qw "$f" /proc/cpuinfo; then
+              echo "::notice::runner lacks $f; built but not run"
+              exit 0
+            fi
+          done
+          ./out/build/linux/frontend/frontend_libOTe -u
+
   build-ubuntu:
     runs-on: ubuntu-latest
     timeout-minutes: 60
