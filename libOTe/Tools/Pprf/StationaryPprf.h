@@ -11,6 +11,128 @@ namespace osuCrypto
 
 	extern const std::array<AES, 2> gGgmAes;
 
+#define STATIONARY_PPRF_SIMD8(VAR, STATEMENT) do { \
+	{ constexpr u64 VAR = 0; STATEMENT; } \
+	{ constexpr u64 VAR = 1; STATEMENT; } \
+	{ constexpr u64 VAR = 2; STATEMENT; } \
+	{ constexpr u64 VAR = 3; STATEMENT; } \
+	{ constexpr u64 VAR = 4; STATEMENT; } \
+	{ constexpr u64 VAR = 5; STATEMENT; } \
+	{ constexpr u64 VAR = 6; STATEMENT; } \
+	{ constexpr u64 VAR = 7; STATEMENT; } \
+} while (0)
+
+	namespace pprf
+	{
+		// The per-batch leaf refresh can use the block kernel below when leaves
+		// are blocks, addition is XOR and the output is contiguous.
+		template<typename F, typename CoeffCtx, typename Iter>
+		constexpr bool stationaryBlockLeaves =
+			std::is_same_v<F, block> &&
+			std::is_base_of_v<CoeffCtxGF2, CoeffCtx> &&
+			std::contiguous_iterator<Iter>;
+
+#ifdef OC_ENABLE_VAES
+		// One tree: out[i] = H(in[i]) = AES(in[i]) ^ in[i], the correlation-robust
+		// hash of AES::hashBlocks, returning the XOR of all n outputs. Eight
+		// independent AES chains per step keep both AES units busy (512-bit:
+		// 32 blocks, 256-bit: 16 blocks); keys are broadcast once per batch.
+		OC_FORCEINLINE block stationaryTreeLeaves(
+			const AES& aes, const pprfVaes::YmmKey& yk,
+#ifdef ENABLE_AVX512
+			const pprfVaes::ZmmKey& zk,
+#endif
+			const block* in, block* out, u64 n)
+		{
+			u64 i = 0;
+			__m256i ysum = _mm256_setzero_si256();
+#ifdef ENABLE_AVX512
+			__m512i zsum0 = _mm512_setzero_si512(), zsum1 = _mm512_setzero_si512();
+			for (; i + 32 <= n; i += 32)
+			{
+				__m512i x[8], a[8];
+				STATIONARY_PPRF_SIMD8(c, x[c] = _mm512_loadu_si512(in + i + 4 * c));
+				STATIONARY_PPRF_SIMD8(c, a[c] = _mm512_xor_si512(x[c], zk.k[0]));
+				for (u64 r = 1; r < 10; ++r)
+					STATIONARY_PPRF_SIMD8(c, a[c] = _mm512_aesenc_epi128(a[c], zk.k[r]));
+				STATIONARY_PPRF_SIMD8(c, a[c] = _mm512_xor_si512(_mm512_aesenclast_epi128(a[c], zk.k[10]), x[c]));
+				STATIONARY_PPRF_SIMD8(c, _mm512_storeu_si512(out + i + 4 * c, a[c]));
+				// 0x96 = three-way XOR.
+				zsum0 = _mm512_ternarylogic_epi64(zsum0, a[0], a[2], 0x96);
+				zsum1 = _mm512_ternarylogic_epi64(zsum1, a[1], a[3], 0x96);
+				zsum0 = _mm512_ternarylogic_epi64(zsum0, a[4], a[6], 0x96);
+				zsum1 = _mm512_ternarylogic_epi64(zsum1, a[5], a[7], 0x96);
+			}
+			const auto z = _mm512_xor_si512(zsum0, zsum1);
+			ysum = _mm256_xor_si256(_mm512_castsi512_si256(z), _mm512_extracti64x4_epi64(z, 1));
+#endif
+			for (; i + 16 <= n; i += 16)
+			{
+				__m256i x[8], a[8];
+				STATIONARY_PPRF_SIMD8(c, x[c] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + i + 2 * c)));
+				STATIONARY_PPRF_SIMD8(c, a[c] = _mm256_xor_si256(x[c], yk.k[0]));
+				for (u64 r = 1; r < 10; ++r)
+					STATIONARY_PPRF_SIMD8(c, a[c] = _mm256_aesenc_epi128(a[c], yk.k[r]));
+				STATIONARY_PPRF_SIMD8(c, a[c] = _mm256_xor_si256(_mm256_aesenclast_epi128(a[c], yk.k[10]), x[c]));
+				STATIONARY_PPRF_SIMD8(c, _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i + 2 * c), a[c]));
+				STATIONARY_PPRF_SIMD8(c, ysum = _mm256_xor_si256(ysum, a[c]));
+			}
+			for (; i + 2 <= n; i += 2)
+			{
+				const auto x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + i));
+				auto a = _mm256_xor_si256(x, yk.k[0]);
+				for (u64 r = 1; r < 10; ++r)
+					a = _mm256_aesenc_epi128(a, yk.k[r]);
+				a = _mm256_xor_si256(_mm256_aesenclast_epi128(a, yk.k[10]), x);
+				_mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), a);
+				ysum = _mm256_xor_si256(ysum, a);
+			}
+			block sum = _mm_xor_si128(_mm256_castsi256_si128(ysum), _mm256_extracti128_si256(ysum, 1));
+			if (i < n)
+			{
+				out[i] = aes.hashBlock(in[i]);
+				sum ^= out[i];
+			}
+			return sum;
+		}
+#endif
+
+		// Hash every cached leaf of every tree into `out` (tree-major, as the
+		// cache) and call perTree(j, sum_j) after tree j, where sum_j is the XOR
+		// of tree j's outputs. Not a coroutine and not inlined: the SIMD keys
+		// and chains stay on the stack, out of the caller's coroutine frame.
+		template<typename PerTree>
+		OC_NOINLINE void stationaryBlockLeafRefresh(const AES& aes,
+			const block* share, block* out, u64 numTrees, u64 treeSize, PerTree&& perTree)
+		{
+#ifdef OC_ENABLE_VAES
+			const pprfVaes::YmmKey yk(aes);
+#ifdef ENABLE_AVX512
+			const pprfVaes::ZmmKey zk(aes);
+#endif
+			for (u64 j = 0; j < numTrees; ++j)
+			{
+				const auto offset = j * treeSize;
+				perTree(j, stationaryTreeLeaves(aes, yk,
+#ifdef ENABLE_AVX512
+					zk,
+#endif
+					share + offset, out + offset, treeSize));
+			}
+#else
+			for (u64 j = 0; j < numTrees; ++j)
+			{
+				const auto offset = j * treeSize;
+				aes.hashBlocks(share + offset, treeSize, out + offset);
+				block sum = ZeroBlock;
+				for (u64 i = 0; i < treeSize; ++i)
+					sum ^= out[offset + i];
+				perTree(j, sum);
+			}
+#endif
+		}
+	}
+
 
 	template<
 		typename F,
@@ -105,6 +227,20 @@ namespace osuCrypto
 
 			std::vector<u8> buffer(pprf::checkedSize(
 				pprf::checkedMul(ctx.template byteSize<F>(), numTrees)));
+
+			if constexpr (pprf::stationaryBlockLeaves<F, CoeffCtx, decltype(output.begin())>)
+			{
+				// Same values as the generic loop below: leaf message j is
+				// value[j] ^ (XOR of tree j's refreshed leaves).
+				pprf::stationaryBlockLeafRefresh(aes, mShare.data(), std::to_address(output.begin()),
+					numTrees, treeSize, [&](u64 j, block sum) {
+						const block msg = sum ^ value[j];
+						std::memcpy(buffer.data() + j * sizeof(block), &msg, sizeof(block));
+					});
+				co_await chl.send(std::move(buffer));
+				co_return;
+			}
+
 			span<u8> leafMsgs = buffer;
 			auto shareIter = share.data();
 			auto outIter = output.begin();
@@ -289,8 +425,17 @@ namespace osuCrypto
 			auto shareIter = share.data();
 			auto outIter = output.begin();
 			auto treeSize8 = treeSize / 8 * 8;
-			
+
 			auto points = getPoints(PprfOutputFormat::ByTreeIndex);
+			if constexpr (pprf::stationaryBlockLeaves<F, CoeffCtx, decltype(output.begin())>)
+			{
+				// Same values as the generic loop below: the punctured leaf
+				// absorbs the XOR of tree j's refreshed leaves.
+				block* out = std::to_address(output.begin());
+				pprf::stationaryBlockLeafRefresh(aes, mShare.data(), out, numTrees, treeSize,
+					[&](u64 j, block sum) { out[j * treeSize + points[j]] ^= sum; });
+			}
+			else
 			for (u64 j = 0; j < numTrees; ++j) {
                 // span<u8> buff = leafMsgs.subspan(0, ctx.template byteSize<F>());
                 // leafMsgs = leafMsgs.subspan(buff.size());
@@ -364,5 +509,6 @@ namespace osuCrypto
 }
 
 #undef SIMD8
+#undef STATIONARY_PPRF_SIMD8
 
 #endif

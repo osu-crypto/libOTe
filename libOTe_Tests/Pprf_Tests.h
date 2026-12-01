@@ -18,3 +18,4 @@ void HalfTreePprf_test(const oc::CLP& cmd);
 void Pprf_Audit_Test(const oc::CLP& cmd);
 
 void StationaryPprf_inter_test(const oc::CLP& cmd);
+void StationaryPprf_blockLeaves_test(const oc::CLP& cmd);

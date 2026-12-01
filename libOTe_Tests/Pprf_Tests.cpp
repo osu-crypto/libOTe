@@ -1181,6 +1181,40 @@ void StationaryPprf_inter_test(const oc::CLP& cmd)
 #endif
 }
 
+// The block leaf-refresh kernel against AES::hashBlock, at tree sizes that
+// exercise every step and tail (32-, 16-, 2- and 1-block).
+void StationaryPprf_blockLeaves_test(const oc::CLP& cmd)
+{
+	PRNG prng(CCBlock);
+	const AES aes(prng.get<block>());
+	for (u64 treeSize : { 1, 2, 3, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 102, 210, 1680 })
+	{
+		const u64 numTrees = 3;
+		std::vector<block> share(numTrees * treeSize), out(share.size()), sums(numTrees);
+		prng.get(share.data(), share.size());
+		std::vector<u64> calls;
+		pprf::stationaryBlockLeafRefresh(aes, share.data(), out.data(), numTrees, treeSize,
+			[&](u64 j, block sum) { calls.push_back(j); sums[j] = sum; });
+		if (calls.size() != numTrees)
+			throw RTE_LOC;
+		for (u64 j = 0; j < numTrees; ++j)
+		{
+			if (calls[j] != j)
+				throw RTE_LOC;
+			block expectedSum = ZeroBlock;
+			for (u64 i = 0; i < treeSize; ++i)
+			{
+				const auto expected = aes.hashBlock(share[j * treeSize + i]);
+				if (out[j * treeSize + i] != expected)
+					throw std::runtime_error("stationary leaf differs at size " + std::to_string(treeSize) + ". " LOCATION);
+				expectedSum ^= expected;
+			}
+			if (sums[j] != expectedSum)
+				throw std::runtime_error("stationary tree sum differs at size " + std::to_string(treeSize) + ". " LOCATION);
+		}
+	}
+}
+
 #else
 
 
@@ -1200,6 +1234,7 @@ void RegularPprf_ByTreeIndex_test(const oc::CLP& cmd) { throwDisabled(); }
 void RegularPprf_callback_test(const oc::CLP& cmd) { throwDisabled(); }
 void Pprf_Audit_Test(const oc::CLP& cmd) { throwDisabled(); }
 void StationaryPprf_inter_test(const oc::CLP& cmd) { throwDisabled(); }
+void StationaryPprf_blockLeaves_test(const oc::CLP& cmd) { throwDisabled(); }
 void HalfTreePprf_test(const oc::CLP& cmd) { throwDisabled(); }
 
 #endif
