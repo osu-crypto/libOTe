@@ -229,6 +229,7 @@ namespace tests_libOTe
 			tc.add("HalfTreePprf_test                         ", HalfTreePprf_test);
 			tc.add("Pprf_Audit_Test                           ", Pprf_Audit_Test);
 			tc.add("StationaryPprf_inter_test                ", StationaryPprf_inter_test);
+			tc.add("StationaryPprf_blockLeaves_test          ", StationaryPprf_blockLeaves_test);
 
 
 
