@@ -20,6 +20,7 @@
 
 namespace osuCrypto
 {
+	namespace spin_ot::detail { struct RegularTiles; }
 
 #define REGULAR_PPRF_SIMD8(VAR, STATEMENT) do { \
 	{ constexpr u64 VAR = 0; STATEMENT; } \
@@ -116,6 +117,15 @@ namespace osuCrypto
 		// AES_keep(x) ^ x under gGgmAes[keep], the same layout and values as
 		// gGgmAes[keep].hashBlocks<8>. Both keys run interleaved so 8 YMM AES
 		// chains are in flight. sum0/sum1 (8 blocks each) are XOR-accumulated.
+		template<bool ClearLow>
+		OC_FORCEINLINE __m256i leafOutput(__m256i x)
+		{
+			if constexpr (ClearLow)
+				return _mm256_and_si256(x, _mm256_set_epi64x(-1, -2, -1, -2));
+			return x;
+		}
+
+		template<bool ClearLow = false>
 		OC_FORCEINLINE void leafLevel(const YmmKey& k0, const YmmKey& k1,
 			const AlignedArray<block, 8>* parents, block* out, u64 width, block* sum0, block* sum1)
 		{
@@ -141,8 +151,8 @@ namespace osuCrypto
 #define OC_PPRF_OUT(j) \
 				a##j = _mm256_xor_si256(_mm256_aesenclast_epi128(a##j, k0.k[10]), x##j); \
 				b##j = _mm256_xor_si256(_mm256_aesenclast_epi128(b##j, k1.k[10]), x##j); \
-				OC_PPRF_ST(o, j, a##j); \
-				OC_PPRF_ST(o + 8, j, b##j); \
+				OC_PPRF_ST(o, j, leafOutput<ClearLow>(a##j)); \
+				OC_PPRF_ST(o + 8, j, leafOutput<ClearLow>(b##j)); \
 				s0##j = _mm256_xor_si256(s0##j, a##j); \
 				s1##j = _mm256_xor_si256(s1##j, b##j)
 				OC_PPRF_LANES(OC_PPRF_OUT);
@@ -236,7 +246,17 @@ namespace osuCrypto
 			}
 		}
 
-		template<u64 NP>
+		// Keep raw leaf hashes for both correction sums. Only the stored copies
+		// reserve bit zero in each 128-bit block for the OT receiver.
+		template<bool ClearLow>
+		OC_FORCEINLINE __m512i leafOutput(__m512i x)
+		{
+			if constexpr (ClearLow)
+				return _mm512_and_si512(x, _mm512_set_epi64(-1, -2, -1, -2, -1, -2, -1, -2));
+			return x;
+		}
+
+		template<u64 NP, bool NT = false, bool ClearLow = false>
 		OC_FORCEINLINE void leafStep(const ZmmKey& k0, const ZmmKey& k1,
 			const AlignedArray<block, 8>* parents, block* o,
 			__m512i (&s0)[2], __m512i (&s1)[2])
@@ -249,30 +269,44 @@ namespace osuCrypto
 			for (u64 c = 0; c < C; ++c)
 			{
 				const u64 q = c / 2, v = c % 2;
-				_mm512_storeu_si512(o + 16 * q + 4 * v, a[c]);
-				_mm512_storeu_si512(o + 16 * q + 8 + 4 * v, b[c]);
+				if constexpr (NT) {
+					_mm512_stream_si512(reinterpret_cast<__m512i*>(o + 16 * q + 4 * v), leafOutput<ClearLow>(a[c]));
+					_mm512_stream_si512(reinterpret_cast<__m512i*>(o + 16 * q + 8 + 4 * v), leafOutput<ClearLow>(b[c]));
+				} else {
+					_mm512_storeu_si512(o + 16 * q + 4 * v, leafOutput<ClearLow>(a[c]));
+					_mm512_storeu_si512(o + 16 * q + 8 + 4 * v, leafOutput<ClearLow>(b[c]));
+				}
 				s0[v] = _mm512_xor_si512(s0[v], a[c]);
 				s1[v] = _mm512_xor_si512(s1[v], b[c]);
 			}
 		}
 
+		template<bool ClearLow = false>
 		OC_FORCEINLINE void leafLevel(const ZmmKey& k0, const ZmmKey& k1,
-			const AlignedArray<block, 8>* parents, block* out, u64 width, block* sum0, block* sum1)
+			const AlignedArray<block, 8>* parents, block* out, u64 width, block* sum0, block* sum1, bool stream = false)
 		{
 			__m512i s0[2] = { _mm512_loadu_si512(sum0), _mm512_loadu_si512(sum0 + 4) };
 			__m512i s1[2] = { _mm512_loadu_si512(sum1), _mm512_loadu_si512(sum1 + 4) };
-			u64 p = 0;
-			for (; p + 2 <= width; p += 2)
-				leafStep<2>(k0, k1, parents + p, out + 16 * p, s0, s1);
-			if (p < width)
-				leafStep<1>(k0, k1, parents + p, out + 16 * p, s0, s1);
+			auto emit = [&]<bool NT>() {
+				u64 p = 0;
+				for (; p + 2 <= width; p += 2)
+					leafStep<2, NT, ClearLow>(k0, k1, parents + p, out + 16 * p, s0, s1);
+				if (p < width)
+					leafStep<1, NT, ClearLow>(k0, k1, parents + p, out + 16 * p, s0, s1);
+			};
+			if (stream && !(reinterpret_cast<std::uintptr_t>(out) & 63)) {
+				emit.template operator()<true>();
+				_mm_sfence();
+			} else {
+				emit.template operator()<false>();
+			}
 			_mm512_storeu_si512(sum0, s0[0]); _mm512_storeu_si512(sum0 + 4, s0[1]);
 			_mm512_storeu_si512(sum1, s1[0]); _mm512_storeu_si512(sum1 + 4, s1[1]);
 		}
 
 		// Both children of a parent have the same live width because the domain is even.
 		// Hash all eight lanes for each correction, then store only the live leaves.
-		template<u64 NP>
+		template<u64 NP, bool ClearLow = false, bool Four = false>
 		OC_FORCEINLINE void compactLeafStep(const ZmmKey& k0, const ZmmKey& k1,
 			const AlignedArray<block, 8>* parents, block*& out, u64 firstParent,
 			u64 fullLanes, u64 extraParents, __m512i& sum0, __m512i& sum1)
@@ -283,16 +317,16 @@ namespace osuCrypto
 			hashLeafChains(k0, k1, x, left, right);
 			for (u64 q = 0; q < NP; ++q)
 			{
-				const u64 live = fullLanes + (firstParent + q < extraParents);
+				const u64 live = Four ? 4 : fullLanes + (firstParent + q < extraParents);
 				assert(live >= 4 && live <= 8);
-				const __mmask8 mask = static_cast<__mmask8>((1u << (2 * (live - 4))) - 1);
+				[[maybe_unused]] const __mmask8 mask = static_cast<__mmask8>((1u << (2 * (live - 4))) - 1);
 				sum0 = _mm512_ternarylogic_epi64(sum0, left[2 * q], left[2 * q + 1], 0x96);
 				sum1 = _mm512_ternarylogic_epi64(sum1, right[2 * q], right[2 * q + 1], 0x96);
-				_mm512_storeu_si512(out, left[2 * q]);
-				_mm512_mask_storeu_epi64(out + 4, mask, left[2 * q + 1]);
+				_mm512_storeu_si512(out, leafOutput<ClearLow>(left[2 * q]));
+				if constexpr (!Four) _mm512_mask_storeu_epi64(out + 4, mask, leafOutput<ClearLow>(left[2 * q + 1]));
 				out += live;
-				_mm512_storeu_si512(out, right[2 * q]);
-				_mm512_mask_storeu_epi64(out + 4, mask, right[2 * q + 1]);
+				_mm512_storeu_si512(out, leafOutput<ClearLow>(right[2 * q]));
+				if constexpr (!Four) _mm512_mask_storeu_epi64(out + 4, mask, leafOutput<ClearLow>(right[2 * q + 1]));
 				out += live;
 			}
 		}
@@ -476,12 +510,17 @@ namespace osuCrypto
 		}
 
 		// Keep the full leaf kernel out of the sender and receiver expansion loops.
+		template<bool ClearLow = false>
 		OC_NOINLINE inline std::array<block, 2> fullLeafLevel(
-			span<const AlignedArray<block, 8>> parents, block* dest)
+			span<const AlignedArray<block, 8>> parents, block* dest, [[maybe_unused]] bool stream = false)
 		{
 			alignas(64) std::array<block, 8> left{}, right{};
-			leafLevel(leafKey<0, true>(), leafKey<1, true>(), parents.data(), dest,
-				parents.size(), left.data(), right.data());
+			leafLevel<ClearLow>(leafKey<0, true>(), leafKey<1, true>(), parents.data(), dest,
+				parents.size(), left.data(), right.data()
+#ifdef ENABLE_AVX512
+				, stream
+#endif
+			);
 			return { fold8(left.data()), fold8(right.data()) };
 		}
 
@@ -633,7 +672,7 @@ namespace osuCrypto
 #undef REGULAR_PPRF_STORE_HASH
 		}
 
-		template<bool CacheLeafKeys = false, typename Iter, typename Sums, typename CoeffCtx>
+		template<bool CacheLeafKeys = false, bool ClearLow = false, bool Tiled = false, typename Iter, typename Sums, typename CoeffCtx>
 		OC_FORCEINLINE u64 hashPhysicalBlockLeaves(span<AlignedArray<block, 8>> parents,
 			u64 domain, Iter output, Sums& leafSums, CoeffCtx& ctx)
 		{
@@ -656,11 +695,17 @@ namespace osuCrypto
 #ifdef ENABLE_AVX512
 				__m512i sum0 = _mm512_setzero_si512(), sum1 = _mm512_setzero_si512();
 				u64 p = 0;
+				// In the four-lane suffix, store exactly one vector per side.
+				// Keep both vectors in the correction sum even there.
+				const u64 mixed = Tiled && fullLanes == 4 ? partialSize / 2 : parents.size();
+				for (; p < mixed && p + 2 <= parents.size(); p += 2)
+					pprfVaes::compactLeafStep<2, ClearLow>(k0, k1, parents.data() + p, dest,
+						p, fullLanes, partialSize / 2, sum0, sum1);
 				for (; p + 2 <= parents.size(); p += 2)
-					pprfVaes::compactLeafStep<2>(k0, k1, parents.data() + p, dest,
+					pprfVaes::compactLeafStep<2, ClearLow, true>(k0, k1, parents.data() + p, dest,
 						p, fullLanes, partialSize / 2, sum0, sum1);
 				if (p < parents.size())
-					pprfVaes::compactLeafStep<1>(k0, k1, parents.data() + p, dest,
+					pprfVaes::compactLeafStep<1, ClearLow>(k0, k1, parents.data() + p, dest,
 						p, fullLanes, partialSize / 2, sum0, sum1);
 				leafSums[0] ^= pprfVaes::fold4(sum0);
 				leafSums[1] ^= pprfVaes::fold4(sum1);
@@ -757,10 +802,13 @@ namespace osuCrypto
 		typename CoeffCtx = DefaultCoeffCtx<F>
 	>
 	class RegularPprfSender : public PprfSender<F, CoeffCtx> {
+		friend struct spin_ot::detail::RegularTiles;
 	public:
 
 		// the number of leaves in a single tree.
 		u64 mDomain = 0;
+		// The producer may opt in when complete leaves are consumed in bulk.
+		bool mStreamLeaves = false;
 
 		// the depth of each tree.
 		u64 mDepth = 0;
@@ -800,6 +848,7 @@ namespace osuCrypto
 		{
 			auto depth = pprf::validateConfigure(domainSize, pointCount);
 			mDomain = domainSize;
+			mStreamLeaves = false;
 			mDepth = depth;
 			mPntCount = pointCount;
 
@@ -1050,6 +1099,7 @@ namespace osuCrypto
 			}
 		}
 
+		template<bool Tile=false>
 		OC_NOINLINE void expandPhysicalEight(block seed, u64 firstTree, bool program,
 			span<span<AlignedArray<block, 8>>> levels, VecF& output, VecF& callbackLeaves,
 			span<std::array<block, 2>> encSums, span<u8> leafMsgs, CoeffCtx& ctx)
@@ -1063,13 +1113,13 @@ namespace osuCrypto
 			expandTopLevel<2>(firstTree, quads, tops, encSums);
 			const u64 sumsPerTree = mDepth - 1, bytesPerTree = leafMsgs.size() / 8;
 			for (u64 t = 0; t < 8; ++t)
-				expandFromTop<PprfOutputFormat::ByPhysicalIndex>(tops + 8 * t, firstTree + t,
+				expandFromTop<PprfOutputFormat::ByPhysicalIndex,Tile>(tops + 8 * t, firstTree + t,
 					program, levels, output, callbackLeaves,
 					encSums.subspan(t * sumsPerTree + 3, sumsPerTree - 3),
 					leafMsgs.subspan(t * bytesPerTree, bytesPerTree), ctx);
 		}
 
-		template<PprfOutputFormat Format>
+		template<PprfOutputFormat Format,bool Tile=false>
 		OC_NOINLINE void expandFromTop(const block* current, u64 treeIdx, bool programPuncturedPoint,
 			span<span<AlignedArray<block, 8>>> levels, VecF& output, VecF& callbackLeaves,
 			span<std::array<block, 2>> encSums, span<u8> leafMsgs, CoeffCtx& ctx)
@@ -1127,13 +1177,14 @@ namespace osuCrypto
 			const auto subtreeDomain = mDepth > 3 ? padded / 8 : padded;
 			u64 nativeLeaf = 0;
 
+			const u64 row=Tile ? (treeIdx & 7) : treeIdx;
 			auto storeLeaf = [&](u64 logicalLeaf, u64 physicalLeaf, const F& value) {
 				if constexpr (Format == PprfOutputFormat::ByLeafIndex)
 					ctx.copy(output[logicalLeaf * mPntCount + treeIdx], value);
 				else if constexpr (Format == PprfOutputFormat::ByTreeIndex)
 					ctx.copy(output[treeIdx * mDomain + logicalLeaf], value);
 				else if constexpr (Format == PprfOutputFormat::ByPhysicalIndex)
-					ctx.copy(output[treeIdx * mDomain + physicalLeaf], value);
+					ctx.copy(output[row * mDomain + physicalLeaf], value);
 				else
 					ctx.copy(callbackLeaves[physicalLeaf], value);
 			};
@@ -1166,8 +1217,8 @@ namespace osuCrypto
 					if constexpr (std::is_same_v<F, block> && Format == PprfOutputFormat::ByPhysicalIndex)
 					{
 						// Reuse the public broadcast schedules across sender trees.
-						nativeLeaf = pprf::hashPhysicalBlockLeaves<true>(parents, mDomain,
-							output.begin() + treeIdx * mDomain, leafSums, ctx);
+						nativeLeaf = pprf::hashPhysicalBlockLeaves<true, false, Tile>(parents, mDomain,
+							output.begin() + row * mDomain, leafSums, ctx);
 						return;
 					}
 					alignas(64) std::array<block, 8> hashed;
@@ -1197,14 +1248,15 @@ namespace osuCrypto
 					{
 						block* dest;
 						if constexpr (Format == PprfOutputFormat::ByPhysicalIndex)
-							dest = output.data() + treeIdx * mDomain;
+							dest = output.data() + row * mDomain;
 						else
 							dest = callbackLeaves.data();
 
 						block leftAccumulator = ZeroBlock;
 						block rightAccumulator = ZeroBlock;
 #ifdef OC_ENABLE_VAES
-						const auto sums = pprfVaes::fullLeafLevel(parents, dest);
+						const auto sums = pprfVaes::fullLeafLevel(parents, dest,
+							!Tile && mStreamLeaves && Format == PprfOutputFormat::ByPhysicalIndex);
 						leftAccumulator ^= sums[0];
 						rightAccumulator ^= sums[1];
 						nativeLeaf += 16 * parents.size();
@@ -1461,6 +1513,17 @@ namespace osuCrypto
 			u64 numThreads,
 			CoeffCtx ctx = {}) override
 		{
+			return expandImpl<false>(chl, output, oFormat, programPuncturedPoint, numThreads, std::move(ctx));
+		}
+
+	private:
+		friend class SilentOtExtReceiver;
+
+		// Only the packed Silent OT receiver can discard output low bits.
+		template<bool ClearLow>
+		task<> expandImpl(Socket& chl, VecF& output, PprfOutputFormat oFormat,
+			bool programPuncturedPoint, u64 numThreads, CoeffCtx ctx, bool stream = false)
+		{
 			(void)numThreads;
 			auto consumeBaseOts = false;
 			MACORO_TRY {
@@ -1526,10 +1589,10 @@ namespace osuCrypto
 								points[tree], ctx);
 							break;
 						case PprfOutputFormat::ByPhysicalIndex:
-							expandOne<PprfOutputFormat::ByPhysicalIndex>(
+							expandOne<PprfOutputFormat::ByPhysicalIndex, ClearLow>(
 								tree, programPuncturedPoint, levelSpan,
 								output, callbackLeaves, treeSums, treeLeaves,
-								points[tree], ctx);
+								points[tree], ctx, stream);
 							break;
 						case PprfOutputFormat::Callback:
 							expandOne<PprfOutputFormat::Callback>(
@@ -1562,6 +1625,7 @@ namespace osuCrypto
 			}
 		}
 
+	public:
 		void clear() override
 		{
 			mBaseOTs.resize(0, 0);
@@ -1572,7 +1636,7 @@ namespace osuCrypto
 			mPntCount = 0;
 		}
 
-		template<PprfOutputFormat Format>
+		template<PprfOutputFormat Format, bool ClearLow = false, bool Tile=false>
 		void expandOne(
 			u64 treeIdx,
 			bool programPuncturedPoint,
@@ -1582,7 +1646,7 @@ namespace osuCrypto
 			span<std::array<block, 2>> theirSums,
 			span<u8> leafMsgs,
 			u64 point,
-			CoeffCtx& ctx)
+			CoeffCtx& ctx, [[maybe_unused]] bool stream = false)
 		{
 			assert(theirSums.size() == mDepth - 1);
 			auto theirSumsIter = theirSums.begin();
@@ -1709,13 +1773,20 @@ namespace osuCrypto
 			const auto subtreeDomain = mDepth > 3 ? padded / 8 : padded;
 			u64 nativeLeaf = 0;
 
+			const u64 row=Tile ? (treeIdx & 7) : treeIdx;
 			auto storeLeaf = [&](u64 logicalLeaf, u64 physicalLeaf, const F& value) {
 				if constexpr (Format == PprfOutputFormat::ByLeafIndex)
 					ctx.copy(output[logicalLeaf * mPntCount + treeIdx], value);
 				else if constexpr (Format == PprfOutputFormat::ByTreeIndex)
 					ctx.copy(output[treeIdx * mDomain + logicalLeaf], value);
 				else if constexpr (Format == PprfOutputFormat::ByPhysicalIndex)
-					ctx.copy(output[treeIdx * mDomain + physicalLeaf], value);
+					{
+					// Reconstructed siblings overwrite the vector stores.
+					if constexpr (ClearLow)
+						output[row * mDomain + physicalLeaf] = value & (AllOneBlock ^ OneBlock);
+					else
+						ctx.copy(output[row * mDomain + physicalLeaf], value);
+				}
 				else
 					ctx.copy(callbackLeaves[physicalLeaf], value);
 			};
@@ -1747,8 +1818,8 @@ namespace osuCrypto
 				auto generateGeneric = [&] {
 					if constexpr (std::is_same_v<F, block> && Format == PprfOutputFormat::ByPhysicalIndex)
 					{
-						nativeLeaf = pprf::hashPhysicalBlockLeaves(parents, mDomain,
-							output.begin() + treeIdx * mDomain, leafSums, ctx);
+						nativeLeaf = pprf::hashPhysicalBlockLeaves<false, ClearLow && Tile, Tile>(parents, mDomain,
+							output.begin() + row * mDomain, leafSums, ctx);
 						return;
 					}
 					std::array<block, 8> hashed;
@@ -1778,14 +1849,14 @@ namespace osuCrypto
 					{
 						block* dest;
 						if constexpr (Format == PprfOutputFormat::ByPhysicalIndex)
-							dest = output.data() + treeIdx * mDomain;
+							dest = output.data() + row * mDomain;
 						else
 							dest = callbackLeaves.data();
 
 						block leftAccumulator = gGgmAes[0].hashBlock(ZeroBlock);
 						block rightAccumulator = gGgmAes[1].hashBlock(ZeroBlock);
 #ifdef OC_ENABLE_VAES
-						const auto sums = pprfVaes::fullLeafLevel(parents, dest);
+						const auto sums = pprfVaes::fullLeafLevel<ClearLow>(parents, dest, stream);
 						leftAccumulator ^= sums[0];
 						rightAccumulator ^= sums[1];
 						nativeLeaf += 16 * parents.size();

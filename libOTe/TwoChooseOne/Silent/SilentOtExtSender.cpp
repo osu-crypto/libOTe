@@ -306,6 +306,20 @@ namespace osuCrypto
         mSpin.reset();
 #endif
 		mB = {};
+#ifdef ENABLE_SPIN
+        if (mLpnMultType == MultType::Spin)
+        {
+            SpinCode::reserveExpansion(mB, mNoiseVecSize);
+#if defined(OC_ENABLE_VAES) && defined(ENABLE_AVX512)
+            // Give the stationary seed cache the same page hints as the output.
+            if (mNoiseDist == SdNoiseDistribution::Stationary && mNoiseVecSize >= SpinCode::streamBlocks(mNoiseDist))
+                SpinCode::reserveExpansion(std::get<1>(mGenVar).mShare, mNoiseVecSize);
+            // Large expansions evict the transpose workspace on Zen 4.
+            if (mNoiseVecSize >= SpinCode::streamBlocks(mNoiseDist))
+                std::visit([](auto& g) { g.mStreamLeaves = true; }, mGenVar);
+#endif
+        }
+#endif
 		mEncodeTemp = {};
 		mDelta.reset();
 		mMalCheckOts = {};
