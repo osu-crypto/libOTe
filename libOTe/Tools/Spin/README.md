@@ -15,7 +15,7 @@ SPIN adds no Silent VOLE profile.
 
 ## Dependency and platforms
 
-SPIN 0.4.4 needs CMake 3.20+ and a little-endian target. It runs on every CPU:
+SPIN 0.4.5 needs CMake 3.20+ and a little-endian target. It runs on every CPU:
 SPIN picks AVX-512, AVX2+GFNI or AVX2 kernels on x86-64, NEON on AArch64
 (including Apple silicon), and a portable C++ kernel elsewhere, all computing
 the same map. `ENABLE_SPIN` defaults on with Silent OT or Silent VOLE; explicit
@@ -30,8 +30,8 @@ expansion and sender hash otherwise use the 128-bit AES-NI paths.
 
 ## Interface
 
-[`SpinCode.h`](SpinCode.h) holds everything libOTe adds on top of the SPIN
-library; `SpinConfigure` (`ConfigureCode.h`) picks the noise parameters.
+[`SpinCode.h`](SpinCode.h) wraps the SPIN encoder and its workspace.
+`SpinConfigure` (`ConfigureCode.h`) picks the noise parameters.
 
 ```cpp
 osuCrypto::SpinCode code(requested, seed, noise);  // one party's encoder
@@ -68,6 +68,28 @@ receiver.mSpin.emplace(receiver.mRequestNumOts, receiver.mCodeSeed, receiver.mNo
 Regular noise keeps the code fixed across batches. Stationary noise advances
 `mCodeSeed` after each compression and refreshes in place. `configure()` and
 `clear()` release the encoder.
+
+## Binary triples and OLEs
+
+[SpinBinary.h](SpinBinary.h) provides paired semi-honest sessions on x86-64 builds with Silent OT, SPIN, VAES, AVX-512 and BMI2 enabled. Enable a base OT protocol. Both endpoints must use the same session version, operation, output count and noise distribution. Run the two endpoints concurrently.
+
+```cpp
+using namespace osuCrypto::spin_ot;
+const osuCrypto::u64 count = 1u << 19;
+TripleSender session(count); // TripleReceiver at the other endpoint
+std::vector<osuCrypto::block> a(count / 128), b(count / 128), c(count / 128);
+co_await session.expand({a, b, c}, prng, socket);
+```
+
+Each span holds ceil(count / 128) blocks. Ignore unused bits at the end. For triples, XOR the two shares of each variable to reconstruct a, b and c, with c = a AND b. For binary OLE, use `OleSender` and `OleReceiver` with `{a, {}, c}`. The two shares of c XOR to the AND of the parties' respective a inputs, which the session generates.
+
+Regular noise is the default. Pass `osuCrypto::SdNoiseDistribution::Stationary` to both constructors to reuse cached seeds and the heuristic banked setup across batches. The session provisions fresh base correlations. Regular expansion retains the complete padded tree and both correction sums. For partial domains the receiver samples valid indices within the live width. If supplying base correlations to the lower-level regular API, use `sampleBaseChoiceBits` to obtain valid choices before generating the corresponding OTs.
+
+A one-byte offer from each endpoint selects streaming when both support the required SPIN plan. Regular sessions negotiate on the first batch. Stationary sessions first populate the seed cache and negotiate for later batches. Each input tile contains physical leaves in producer order. The reverse stream maps successive groups of 64 inputs to descending 64-record epochs while preserving order inside an epoch. This fixed permutation can change fixed-seed outputs compared with ordinary expansion.
+
+Keep the session, PRNG, socket and disjoint output spans alive and exclusive until completion. Reuse a session sequentially. If an active call fails, discard its output and recreate both sessions.
+
+[SpinRandomOt.h](SpinRandomOt.h) also exposes the lower-level stationary random OT adapter. It needs a warm seed cache and matching fresh base correlations. Both endpoints must agree on corrections per message. Compute tile sizes can differ. Use this interface only when both endpoints explicitly opt into its layout.
 
 ## Profiling
 
