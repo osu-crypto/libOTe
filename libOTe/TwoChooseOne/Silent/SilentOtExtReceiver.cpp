@@ -899,7 +899,6 @@ namespace osuCrypto
 				exConvEncoder.dualEncode<block, CoeffCtxGF2>(mA.begin(), {});
 				break;
 			}
-			case MultType::BlkAcc3x8:
 			case MultType::BlkAcc3x32:
 			{
 				// Use Block-Accumulator code for compression
@@ -1003,7 +1002,6 @@ namespace osuCrypto
 
 				break;
 			}
-			case MultType::BlkAcc3x8:
 			case MultType::BlkAcc3x32:
 			{
 				// Use Block-Accumulator code for both A and C

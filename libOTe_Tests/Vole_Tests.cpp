@@ -572,7 +572,7 @@ void Vole_Silent_BlkAcc_test(const oc::CLP& cmd)
 	auto noise = (SdNoiseDistribution)cmd.getOr("noise", 0);
 	auto debug = cmd.isSet("debug");
 	for (u64 n : {128, 33341})
-		Vole_Silent_test_impl<block, block, CoeffCtxGF128>(n, MultType::BlkAcc3x8, debug, false, false, noise);
+		Vole_Silent_test_impl<block, block, CoeffCtxGF128>(n, MultType::BlkAcc3x32, debug, false, false, noise);
 }
 
 void Vole_Silent_Tungsten_test(const oc::CLP& cmd)
@@ -840,10 +840,6 @@ void Vole_Silent_NoiseSampling_test(const oc::CLP&)
 			pseudoDistance != 0.20)
 			throw UnitTestFail("conservative ExConv pseudo-distance parameters changed unexpectedly");
 
-		BlkAccConfigure(MultType::BlkAcc3x8, scaler, sigma, depth, pseudoDistance);
-		if (scaler != 2 || sigma != 8 || depth != 3 || pseudoDistance != 0.15)
-			throw UnitTestFail("aggressive BlkAcc pseudo-distance parameters changed unexpectedly");
-
 		BlkAccConfigure(MultType::BlkAcc3x32, scaler, sigma, depth, pseudoDistance);
 		if (scaler != 2 || sigma != 32 || depth != 3 || pseudoDistance != 0.20)
 			throw UnitTestFail("conservative BlkAcc pseudo-distance parameters changed unexpectedly");
@@ -856,7 +852,8 @@ void Vole_Silent_NoiseSampling_test(const oc::CLP&)
 		if (scaler != 2 || pseudoDistance != 0.25)
 			throw UnitTestFail("quasi-cyclic pseudo-distance parameters changed unexpectedly");
 
-		for (int retired : { 4, 5, 6 })
+		// 4, 5, 6: low-weight EA modes. 10: the sigma=8 block-accumulate mode.
+		for (int retired : { 4, 5, 6, 10 })
 		{
 			bool rejected = false;
 			try
@@ -870,7 +867,7 @@ void Vole_Silent_NoiseSampling_test(const oc::CLP&)
 				rejected = true;
 			}
 			if (!rejected)
-				throw UnitTestFail("retired low-weight EA mode was accepted");
+				throw UnitTestFail("retired code mode was accepted");
 		}
 	}
 

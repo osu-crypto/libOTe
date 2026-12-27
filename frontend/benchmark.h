@@ -397,7 +397,7 @@ namespace osuCrypto
 
 		u64 n = cmd.getOr<u64>("n", k * cmd.getOr("R", 2.0));
 
-		u64 sigma = cmd.getOr("sigma", 8);
+		u64 sigma = cmd.getOr("sigma", 32);
 		u64 dpeth = cmd.getOr("depth", 3);
 
 		auto blk = cmd.isSet("blk");
