@@ -1,6 +1,7 @@
 #pragma once
 #include "BaseCode.h"
-#include "Randomness.h" // For xorshifthash
+#include <array>
+#include <cstring>
 #include <cryptoTools/Common/Defines.h>
 #include <cryptoTools/Crypto/AES.h>
 #include "libOTe/Tools/LDPC/Mtx.h"
@@ -9,36 +10,38 @@ namespace osuCrypto
 {
 
 	/**
-	 * @brief A pseudorandom number generator using XOR-shift for the block diagonal code
+	 * @brief The pseudorandom bit generator that samples the block diagonal code
 	 *
-	 * This class provides a deterministic sequence of bytes used to determine
-	 * which bits from the input blocks contribute to each output bit.
-	 * It maintains internal state and a buffer of random bytes that are generated
-	 * as needed.
+	 * This class provides a deterministic sequence of bits that decide which
+	 * input positions contribute to each output position, i.e. the entries of
+	 * the random sigma-row blocks. The bits are AES in counter mode keyed by the
+	 * (public) code seed, so both parties derive the same matrix from the seed.
+	 *
+	 * A GF(2)-linear generator such as xorshift must not be used here: its
+	 * successive outputs are linear functions of each other, which makes the
+	 * rows of a block linearly related instead of independent and uniform.
 	 */
-	struct BlockDiagXorShift
+	struct BlockDiagRand
 	{
-		block mState;
+		AES mAes;
+		u64 mCounter = 0;
 		std::array<u8, 128> mBuffer;
 
-		BlockDiagXorShift() = default;
-		BlockDiagXorShift(block seed) : mState(seed) {}
+		BlockDiagRand() = default;
+		BlockDiagRand(block seed) : mAes(seed) {}
 
 		/**
-		 * @brief Generate 128 random bytes and return them. Each bit is zero one.
+		 * @brief Generate the next 128 pseudorandom bits, one bit per byte.
 		 *
-		 * Uses the XOR-shift algorithm to evolve the internal state and
-		 * extracts bits from the state to fill the buffer with random bytes.
-		 *
-		 * @return A span containing 128 random bytes
+		 * @return A pointer to 128 bytes, each of which is zero or one.
 		 */
 		auto operator()()
 		{
-			mState = xorshifthash(mState);
+			block bits128 = mAes.ecbEncBlock(block(0, mCounter++));
 			for (u64 i = 0; i < 8; ++i)
 			{
-				auto bits = mState.srli_epi64(i) & block::allSame<u8>(1);
-				memcpy(mBuffer.data() + i * 16, &bits, sizeof(mState));
+				auto bits = bits128.srli_epi64(static_cast<u8>(i)) & block::allSame<u8>(1);
+				memcpy(mBuffer.data() + i * 16, &bits, sizeof(block));
 			}
 			return mBuffer.data();
 		}
@@ -56,9 +59,9 @@ namespace osuCrypto
 	 * For each output position, a local subset of input bits are XORed together.
 	 *
 	 * @tparam T The type of elements being processed (typically block or u8)
-	 * @tparam Rand The randomness source type (defaults to BlockDiagXorShift)
+	 * @tparam Rand The randomness source type (defaults to BlockDiagRand)
 	 */
-	template <typename Rand = BlockDiagXorShift>
+	template <typename Rand = BlockDiagRand>
 	class BlockDiagonal// : public BaseCode<T>
 	{
 		u64 mK = 0;  // Size of output (message size)
@@ -170,7 +173,7 @@ namespace osuCrypto
 						{
 							if (count++ == 128)
 							{
-								// rerandomize the seed as XorShift is not perfect.
+								// periodically rekey the generator from a fresh seed.
 								seed = mAesFixedKey.hashBlock(seed);
 								rand = Rand(seed);
 								count = 0;
@@ -251,7 +254,7 @@ namespace osuCrypto
 						{
 							if (count++ == 128)
 							{
-								// rerandomize the seed as XorShift is not perfect.
+								// periodically rekey the generator from a fresh seed.
 								seed = mAesFixedKey.hashBlock(seed);
 								rand = Rand(seed);
 								count = 0;
@@ -315,7 +318,7 @@ namespace osuCrypto
 						{
 							if (count++ == 128)
 							{
-								// rerandomize the seed as XorShift is not perfect.
+								// periodically rekey the generator from a fresh seed.
 								seed = mAesFixedKey.hashBlock(seed);
 								rand = Rand(seed);
 								count = 0;
@@ -351,7 +354,7 @@ namespace osuCrypto
 						{
 							if (count++ == 128)
 							{
-								// rerandomize the seed as XorShift is not perfect.
+								// periodically rekey the generator from a fresh seed.
 								seed = mAesFixedKey.hashBlock(seed);
 								rand = Rand(seed);
 								count = 0;
