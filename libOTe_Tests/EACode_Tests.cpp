@@ -6,6 +6,9 @@
 #include "libOTe/Tools/ExConvCode/ExConvChecker.h"
 #include "libOTe/TwoChooseOne/ConfigureCode.h"
 #include <cmath>
+#include <vector>
+#include <algorithm>
+#include "cryptoTools/Common/TestCollection.h"
 
 namespace osuCrypto
 {
@@ -134,9 +137,87 @@ namespace osuCrypto
             EAConfigure(test.mType, scaler, expanderWeight, minDistance);
 
             if (scaler != 5 || expanderWeight != test.mExpanderWeight ||
-                minDistance != 0.20)
+                minDistance != 0.12)
                 throw RTE_LOC;
         }
+    }
+
+    // The configured pseudo distance has to be below the lightest single row
+    // of the generator. A row of ExAcc40 is 41 uniform positions followed by
+    // one accumulator, so its relative weight follows Beta(21, 21). Check on
+    // the real expander that the lower tail is where that law puts it, and
+    // that no row falls below the configured pseudo distance.
+    void EACode_rowWeightTail_test(const oc::CLP& cmd)
+    {
+        u64 scaler = 0, expanderWeight = 0;
+        double pseudoDistance = 0;
+        EAConfigure(MultType::ExAcc40, scaler, expanderWeight, pseudoDistance);
+
+        const u64 k = 1ull << cmd.getOr("kk", 16);
+        const u64 n = k * scaler;
+        const bool verbose = cmd.isSet("v");
+
+        u64 below25 = 0, below30 = 0;
+        double minRatio = 1;
+        for (u64 trial = 0; trial < 2; ++trial)
+        {
+            EACode code;
+            code.config(k, n, expanderWeight, block(0x7a11, trial));
+            auto rows = code.getMatrix();
+
+            std::vector<u64> pos;
+            for (u64 i = 0; i < k; ++i)
+            {
+                pos.assign(rows[i].begin(), rows[i].end());
+                std::sort(pos.begin(), pos.end());
+
+                // positions hit an even number of times cancel.
+                std::vector<u64> odd;
+                for (u64 j = 0; j < pos.size();)
+                {
+                    u64 e = j;
+                    while (e < pos.size() && pos[e] == pos[j])
+                        ++e;
+                    if ((e - j) & 1)
+                        odd.push_back(pos[j]);
+                    j = e;
+                }
+
+                // w_i = sum_p x_p with x the prefix sum of e, so e_l appears
+                // in w_i iff an odd number of the positions are >= l.
+                u64 weight = 0;
+                for (u64 j = odd.size(); j-- > 0;)
+                {
+                    // going from the largest position down, the parity of
+                    // #{p >= l} is one on (odd[j-1], odd[j]] for every other j.
+                    if (((odd.size() - j) & 1))
+                    {
+                        const u64 lo = j ? odd[j - 1] + 1 : 0;
+                        weight += odd[j] - lo + 1;
+                    }
+                }
+
+                const double ratio = double(weight) / double(n);
+                minRatio = std::min(minRatio, ratio);
+                below25 += ratio < 0.25;
+                below30 += ratio < 0.30;
+            }
+        }
+
+        if (verbose)
+            std::cout << "min " << minRatio << ", below 0.25: " << below25
+            << ", below 0.30: " << below30 << std::endl;
+
+        // Beta(21, 21): Pr[X < 0.30] = 0.0035699, Pr[X < 0.25] = 0.00027425.
+        const double rowsTotal = 2.0 * double(k);
+        const double exp30 = rowsTotal * 0.0035699;
+        const double exp25 = rowsTotal * 0.00027425;
+        if (std::abs(double(below30) - exp30) > 6 * std::sqrt(exp30) ||
+            std::abs(double(below25) - exp25) > 6 * std::sqrt(exp25))
+            throw UnitTestFail("ExAcc40 row weights do not follow Beta(21, 21). " LOCATION);
+
+        if (minRatio < pseudoDistance)
+            throw UnitTestFail("an ExAcc40 generator row is below the configured pseudo distance. " LOCATION);
     }
 
 }

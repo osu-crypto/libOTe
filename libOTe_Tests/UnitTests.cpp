@@ -85,6 +85,7 @@ namespace tests_libOTe
 			tc.add("EACode_encode_basic_test                ", EACode_encode_basic_test);
 			tc.add("EACode_weight_test                      ", EACode_weight_test);
 			tc.add("EACode_config_test                      ", EACode_config_test);
+			tc.add("EACode_rowWeightTail_test               ", EACode_rowWeightTail_test);
 
 			tc.add("ExConvCode_encode_basic_test            ", ExConvCode_encode_basic_test);
 			tc.add("ExConvCode_Audit_Test                   ", ExConvCode_Audit_Test);
