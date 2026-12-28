@@ -141,9 +141,17 @@ namespace osuCrypto
         case osuCrypto::MultType::ExAcc40:
             expanderWeight = 41;
             // Fixed-weight EA is asymptotically vulnerable to signature
-            // collisions. Weight 41 is retained for practical dimensions with
-            // explicit margin below the generator-row heuristic.
-            minDist = 0.20;
+            // collisions. Weight 41 is retained for practical dimensions.
+            //
+            // The pseudo distance must sit below the lightest single
+            // generator row, since an attacker can simply pick that row. A
+            // row is 41 uniform positions followed by one accumulator, so its
+            // relative weight is the sum of 21 of the 42 uniform spacings,
+            // i.e. Beta(21, 21): mean 1/2 but with a lower tail that the k
+            // rows reach. The expected number of rows below 0.20 is about 9
+            // at k=2^20 and 140 at k=2^24, so 0.20 was too high. Below 0.12
+            // it is about 2^-10 at k=2^20, 2^-6 at k=2^24 and 2^-4 at k=2^26.
+            minDist = 0.12;
             break;
         default:
             throw RTE_LOC;

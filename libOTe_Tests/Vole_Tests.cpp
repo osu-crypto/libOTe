@@ -825,7 +825,7 @@ void Vole_Silent_NoiseSampling_test(const oc::CLP&)
 		double pseudoDistance = 0;
 
 		EAConfigure(MultType::ExAcc40, scaler, expanderWeight, pseudoDistance);
-		if (scaler != 5 || expanderWeight != 41 || pseudoDistance != 0.20)
+		if (scaler != 5 || expanderWeight != 41 || pseudoDistance != 0.12)
 			throw UnitTestFail("EA pseudo-distance parameters changed unexpectedly");
 
 		ExConvConfigure(MultType::ExConv7x24, scaler, expanderWeight,
