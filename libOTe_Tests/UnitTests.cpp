@@ -98,6 +98,9 @@ namespace tests_libOTe
 			tc.add("Permutation_data_test                    ", Permutation_data_test);
 			tc.add("Permutation_chunk_test                   ", Permutation_chunk_test);
 			tc.add("Permutation_Audit_Test                  ", Permutation_Audit_Test);
+			tc.add("Permutation_Feistel2K_simd_test         ", Permutation_Feistel2K_simd_test);
+			tc.add("Permutation_Feistel2K_bijection_test    ", Permutation_Feistel2K_bijection_test);
+			tc.add("Permutation_Feistel2K_differential_test ", Permutation_Feistel2K_differential_test);
 
 			tc.add("RegularDpf_Multiply_Test                ", RegularDpf_Multiply_Test);
 			tc.add("RegularDpf_MultByte_Test                ", RegularDpf_MultByte_Test);

@@ -783,7 +783,6 @@ namespace osuCrypto
 				else throw std::runtime_error("Chosen BAA requires GF(2^128). " LOCATION);
 				break;
 			}
-			case MultType::BlkAcc3x8:
 			case MultType::BlkAcc3x32:
 			{
 				u64 depth, sigma,scaler;

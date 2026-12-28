@@ -63,7 +63,8 @@ namespace osuCrypto
         ExConv21x24 = 9, // conservative.
 
         // Block-Diagonal Codes: Accelerated Linear Codes for Pseudorandom Correlation Generators
-        BlkAcc3x8 = 10, // fastest with known high minimum distance.
+        // 10 is intentionally unused. It was BlkAcc3x8, the sigma=8 mode,
+        // which was removed because its concrete minimum distance does not hold.
         BlkAcc3x32 = 11,// almost fastest with very high minimum distance.
 
         // experimental
@@ -106,9 +107,6 @@ namespace osuCrypto
             break;
         case osuCrypto::MultType::ExConv7x24:
             o << "ExConv7x24";
-            break;
-        case MultType::BlkAcc3x8:
-            o << "BlkAcc3x8";
             break;
         case MultType::BlkAcc3x32:
             o << "BlkAcc3x32";
@@ -177,21 +175,15 @@ namespace osuCrypto
         u64& depth,
         double& minDist)
     {
-        if (mult == MultType::BlkAcc3x8)
-        {
-            sigma = 8;
-            depth = 3;
-            // The concrete minimum distance is about 0.1. We use 0.15 as an
-            // aggressive pseudo-distance estimate: finding the lowest-weight
-            // words still requires exploiting the sampled global code.
-            minDist = 0.15;
-        }
-        else if (mult == MultType::BlkAcc3x32)
+        if (mult == MultType::BlkAcc3x32)
         {
             sigma = 32;
             depth = 3;
-            // The larger local state makes the known low-weight mechanism
-            // substantially harder to search than for sigma=8.
+            // sigma=32 random block rows. The former sigma=8 mode was removed:
+            // its unfiltered 8-bit rows give efficiently findable low-weight
+            // codewords. Note that over extension fields the accumulator uses
+            // a single fixed constant (CoeffCtx::mulConst), so this distance
+            // estimate is heuristic there, not proven.
             minDist = 0.20;
         }
         else
@@ -296,7 +288,6 @@ namespace osuCrypto
             // the distance requirement in getRegNoiseWeight.
             minDist = multType == MultType::ChosenBaa16x8 ? 0.30 : 0.60;
             break;
-        case MultType::BlkAcc3x8:
         case MultType::BlkAcc3x32:
         {
             u64 sigma, depth;

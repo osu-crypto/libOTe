@@ -3,6 +3,10 @@
 #include "cryptoTools/Common/TestCollection.h"
 #include "cryptoTools/Common/Timer.h"
 #include "cryptoTools/Common/BitVector.h"
+#include "cryptoTools/Crypto/PRNG.h"
+#include <array>
+#include <string>
+#include <algorithm>
 #include <set>
 #include <random>
 #include <iomanip>
@@ -32,6 +36,140 @@ namespace tests_libOTe
 
         if (count != size || outputs.size() != size)
             throw UnitTestFail("FeistelPerm iterator did not cover its domain" LOCATION);
+    }
+
+    namespace
+    {
+        const std::array<block, 4> feistelTestSeeds{ {
+            block(34123421, 2134123), // the default seed
+            block(0x1234, 0x5678),
+            block(0x0123456789abcdefull, 0xfedcba9876543210ull),
+            block(0, 0) } };
+    }
+
+    // The scalar, SIMD and portable-SIMD mixers, and the scalar and SIMD
+    // Feistel maps built from them, must agree bit for bit. Sender and
+    // receiver may take different paths through the chunked encoders.
+    void Permutation_Feistel2K_simd_test(const CLP&)
+    {
+        PRNG prng(block(0x5eed, 0xfe157e1));
+        for (u64 t = 0; t < 4096; ++t)
+        {
+            std::array<u32, 4> key, x;
+            auto k = prng.get<u32>();
+            key.fill(k);
+            for (auto& v : x)
+                v = prng.get<u32>();
+            if (t < 4)
+                x = { 0u, 1u, ~0u, 0x80000000u };
+
+            std::array<u32, 4> fast = feistelMix32(block(key), block(x)).get<u32>();
+            std::array<u32, 4> portable = feistelMix32Portable(block(key), block(x)).get<u32>();
+            for (u64 j = 0; j < 4; ++j)
+            {
+                auto exp = feistelMix32(k, x[j]);
+                if (fast[j] != exp || portable[j] != exp)
+                    throw UnitTestFail("scalar and SIMD feistelMix32 disagree" LOCATION);
+            }
+        }
+
+        // total bit counts 2, 3 (odd), 4, 9 (odd), 13 (odd), 16, 17 (odd).
+        for (u64 bits : { 2, 3, 4, 9, 13, 16, 17 })
+        {
+            const u64 n = 1ull << bits;
+            for (auto seed : feistelTestSeeds)
+            {
+                Feistel2KPerm perm(n, seed);
+                for (u32 i = 0; i < n; i += 4)
+                {
+                    std::array<u32, 4> in{ i, i + 1, i + 2, i + 3 };
+                    std::array<u32, 4> out = perm.feistelBijection(block(in)).get<u32>();
+                    for (u64 j = 0; j < 4; ++j)
+                        if (out[j] != perm.feistelBijection(in[j]))
+                            throw UnitTestFail("scalar and SIMD feistelBijection disagree" LOCATION);
+                }
+            }
+        }
+    }
+
+    void Permutation_Feistel2K_bijection_test(const CLP&)
+    {
+        if (Feistel2KPerm(1ull << 10).mKeys.size() < 6)
+            throw UnitTestFail("Feistel2KPerm default round count is below six" LOCATION);
+        if (FeistelPerm(1000).mFeistel.mKeys.size() < 6)
+            throw UnitTestFail("FeistelPerm default round count is below six" LOCATION);
+
+        for (u64 bits : { 1, 2, 3, 4, 5, 8, 11, 16, 19, 20 })
+        {
+            const u64 n = 1ull << bits;
+            for (auto seed : feistelTestSeeds)
+            {
+                Feistel2KPerm perm(n, seed);
+                std::vector<u8> seen(n);
+                for (u64 i = 0; i < n; ++i)
+                {
+                    auto p = perm.feistelBijection(static_cast<u32>(i));
+                    if (p >= n)
+                        throw UnitTestFail("Feistel2KPerm output is out of range" LOCATION);
+                    if (seen[p]++)
+                        throw UnitTestFail("Feistel2KPerm is not a bijection" LOCATION);
+                }
+            }
+        }
+    }
+
+    // A structured permutation makes the accumulate-permute rounds of the
+    // block-accumulate code cancel. Require the map to look like a random
+    // permutation to single-bit differentials: for a random permutation on
+    // 2^20 points the most common output difference is shared by ~16 inputs.
+    void Permutation_Feistel2K_differential_test(const CLP&)
+    {
+        constexpr u32 maxShared = 64;
+        constexpr u32 maxRelation = 16;
+
+        for (u64 bits : { 16, 20 })
+        {
+            const u64 n = 1ull << bits;
+            // D = 2^ceil(bits/2), the lowest bit of the left half.
+            const u32 D = 1u << (bits - bits / 2);
+            std::vector<u32> P(n), hist(n);
+
+            for (auto seed : feistelTestSeeds)
+            {
+                Feistel2KPerm perm(n, seed);
+                for (u64 i = 0; i < n; ++i)
+                    P[i] = perm.feistelBijection(static_cast<u32>(i));
+
+                for (u64 b = 0; b < bits; ++b)
+                {
+                    std::fill(hist.begin(), hist.end(), 0);
+                    u32 worst = 0;
+                    for (u64 i = 0; i < n; ++i)
+                        worst = std::max(worst, ++hist[P[i] ^ P[i ^ (1ull << b)]]);
+
+                    if (worst > maxShared)
+                        throw UnitTestFail("Feistel2KPerm has a high probability differential: " +
+                            std::to_string(worst) + " of 2^" + std::to_string(bits) +
+                            " inputs share one output difference for input bit " +
+                            std::to_string(b) + ". " LOCATION);
+                }
+
+                // P(2t+1) == P(2t) ^ D
+                u32 rel0 = 0;
+                for (u64 t = 0; t < n / 2; ++t)
+                    rel0 += (P[2 * t + 1] == (P[2 * t] ^ D));
+
+                // P(x ^ 1 ^ D) == P(x) ^ 1
+                u32 rel1 = 0;
+                for (u64 x = 0; x < n; ++x)
+                    rel1 += (P[x ^ 1 ^ D] == (P[x] ^ 1));
+
+                if (rel0 > maxRelation || rel1 > maxRelation)
+                    throw UnitTestFail("Feistel2KPerm satisfies a structured relation on " +
+                        std::to_string(rel0) + " / " + std::to_string(rel1) +
+                        " inputs of 2^" + std::to_string(bits) + ". " LOCATION);
+            }
+        }
     }
 
     void Permutation_bijection_test(const CLP& cmd)

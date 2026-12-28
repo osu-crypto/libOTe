@@ -152,9 +152,11 @@ namespace osuCrypto {
          *
          * @param n Size of the permutation (must be a power of 2)
          * @param seed Random seed
-         * @param numRounds Number of Feistel rounds (more rounds = better security)
+         * @param numRounds Number of Feistel rounds. With the feistelMix32 round function,
+         *        six rounds measure the same as a uniformly random permutation
+         *        under single-bit differentials at n=2^20; do not use fewer.
          */
-        Feistel2KPerm(u64 n, block seed = block(34123421, 2134123), u32 numRounds = 4)
+        Feistel2KPerm(u64 n, block seed = block(34123421, 2134123), u32 numRounds = 6)
         {
             init(n, seed, numRounds);
         }
@@ -166,7 +168,7 @@ namespace osuCrypto {
          * @param seed Random seed
          * @param numRounds Number of Feistel rounds
          */
-        void init(u64 n, block seed = block(34123421, 2134123), u32 numRounds = 4)
+        void init(u64 n, block seed = block(34123421, 2134123), u32 numRounds = 6)
         {
             if (n == 0 || n > (1ull << 32))
                 throw std::invalid_argument("Feistel2KPerm domain must fit in a nonzero u32 range.");
@@ -211,15 +213,15 @@ namespace osuCrypto {
             {
                 if (i & 1)
                 {
-                    // F(k,x) = truncate(H(k + x) ^ x)
+                    // F(k,x) = truncate(feistelMix32(k, x) ^ x)
                     // L = L ^ F(k, R)
-					L ^= (xorshifthash(mKeys[i] + R) ^ R) & mLeftSideMask;
+					L ^= (feistelMix32(mKeys[i], R) ^ R) & mLeftSideMask;
                 }
                 else
                 {
-					// F(k,x) = truncate(H(k + x) ^ x)
+					// F(k,x) = truncate(feistelMix32(k, x) ^ x)
 					// R = R ^ F(k, L)
-					R ^= (xorshifthash(mKeys[i] + L) ^ L) & mRightSideMask;
+					R ^= (feistelMix32(mKeys[i], L) ^ L) & mRightSideMask;
                 }
             }
 
@@ -245,15 +247,15 @@ namespace osuCrypto {
             {
                 if (i & 1)
                 {
-                    // F(k,x) = truncate(H(k + x) ^ x)
+                    // F(k,x) = truncate(feistelMix32(k, x) ^ x)
                     // L = L ^ F(k, R)
-                    L ^= (xorshifthash(mBlkKeys[i].add_epi32(R)) ^ R) & mLMask;
+                    L ^= (feistelMix32(mBlkKeys[i], R) ^ R) & mLMask;
                 }
                 else
                 {
-                    // F(k,x) = truncate(H(k + x) ^ x)
+                    // F(k,x) = truncate(feistelMix32(k, x) ^ x)
                     // R = R ^ F(k, L)
-                    R ^= (xorshifthash(mBlkKeys[i].add_epi32(L)) ^ L) & mRMask;
+                    R ^= (feistelMix32(mBlkKeys[i], L) ^ L) & mRMask;
                 }
             }
 
@@ -404,7 +406,7 @@ namespace osuCrypto {
          * @param seed Random seed
          * @param numRounds Number of Feistel rounds
          */
-        FeistelPerm(u64 n, block seed = block(34123421, 2134123), u32 numRounds = 4)
+        FeistelPerm(u64 n, block seed = block(34123421, 2134123), u32 numRounds = 6)
         {
             init(n, seed, numRounds);
         }
@@ -416,7 +418,7 @@ namespace osuCrypto {
          * @param seed Random seed
          * @param numRounds Number of Feistel rounds
          */
-        void init(u64 n, block seed = block(34123421, 2134123), u32 numRounds = 4)
+        void init(u64 n, block seed = block(34123421, 2134123), u32 numRounds = 6)
         {
             if (n == 0 || n > (1ull << 32))
                 throw std::invalid_argument("FeistelPerm domain must fit in a nonzero u32 range.");
