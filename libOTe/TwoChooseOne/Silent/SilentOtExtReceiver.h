@@ -427,6 +427,11 @@ namespace osuCrypto
 		 */
 		void compress(ChoiceBitPacking packing);
 
+	private:
+		void compressImpl(ChoiceBitPacking packing, bool clearedLeaves);
+
+	public:
+
 		/**
 		 * @brief Returns the PPRF output format used.
 		 *

@@ -15,6 +15,10 @@
 #include "coproto/Socket/BufferingSocket.h"
 #ifdef ENABLE_SPIN
 #include "libOTe/Tools/Spin/SpinCode.h"
+#if defined(ENABLE_SILENTOT) && defined(OC_ENABLE_VAES) && defined(ENABLE_AVX512) && defined(ENABLE_BMI2)
+#include "libOTe/Base/BaseOT.h"
+#include "libOTe/Tools/Spin/SpinBinary.h"
+#endif
 #endif
 #include <limits>
 
@@ -1291,6 +1295,50 @@ void OtExt_Silent_Tungsten_Test(const oc::CLP& cmd)
 void OtExt_Silent_BinaryBAA_Test(const oc::CLP& cmd)
 {
     silentBinaryCodeTest(cmd, MultType::BinaryBAA);
+}
+
+void OtExt_Silent_SpinBinary_Test(const oc::CLP&)
+{
+#if defined(ENABLE_SILENTOT) && defined(ENABLE_SPIN) && defined(OC_ENABLE_VAES) && defined(ENABLE_AVX512) && defined(ENABLE_BMI2) && defined(LIBOTE_HAS_BASE_OT)
+    using namespace osuCrypto::spin_ot;
+    PRNG ps(block(23, 1)), pr(block(23, 2));
+    auto check = [&]<bool Triple>(u64 count, SdNoiseDistribution noise) {
+        auto sockets = cp::LocalAsyncSocket::makePair();
+        BinarySession<true, Triple> sender(count, noise);
+        BinarySession<false, Triple> receiver(count, noise);
+        const u64 n = divCeil(count, 128);
+        std::vector<block> a(n), b(Triple ? n : 0), c(n);
+        std::vector<block> x(n), y(Triple ? n : 0), z(n);
+        for (unsigned round = 0; round < 2; ++round)
+        {
+            auto tx = sender.expand({a, b, c}, ps, sockets[0]);
+            auto rx = receiver.expand({x, y, z}, pr, sockets[1]);
+            eval(tx, rx);
+            for (u64 i = 0; i < n; ++i)
+            {
+                block product;
+                if constexpr (Triple)
+                    product = (a[i] ^ x[i]) & (b[i] ^ y[i]);
+                else
+                    product = a[i] & x[i];
+                if (product != (c[i] ^ z[i]))
+                    throw std::runtime_error("incorrect SPIN binary correlation");
+            }
+        }
+    };
+    for (auto noise : {SdNoiseDistribution::Regular, SdNoiseDistribution::Stationary})
+    {
+        // Fallback, full trees and a partial final output block.
+        for (u64 k : {65536, 524288, 524544})
+        {
+            const u64 tail = k == 524544 ? 17 : 0;
+            check.template operator()<true>(k / 2 - tail, noise);
+            check.template operator()<false>(k - tail, noise);
+        }
+    }
+#else
+    throw UnitTestSkipped("SPIN binary sessions require Silent OT, base OT, VAES, AVX-512 and BMI2");
+#endif
 }
 
 // Silent OT with the SPIN code (MultType::Spin): random and correlated OT,

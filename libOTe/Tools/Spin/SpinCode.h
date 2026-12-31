@@ -10,6 +10,10 @@
 #include <optional>
 #include <variant>
 #include <stdexcept>
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace osuCrypto {
 
@@ -20,6 +24,32 @@ namespace osuCrypto {
 // heuristic refresh. SpinConfigure (ConfigureCode.h) picks the noise.
 class SpinCode {
 public:
+    // A stationary batch also scans a seed vector of nearly the same size.
+    static constexpr u64 streamBlocks(SdNoiseDistribution noise) {
+        return u64(1) << (noise == SdNoiseDistribution::Stationary ? 20 : 21);
+    }
+
+    // Called once on the empty expansion vector during configuration.
+    static void reserveExpansion(AlignedUnVector<block>& v, u64 n) {
+        if (n < (u64(1) << 19))
+            return;
+        // The pinned cryptoTools allocator guarantees 32 bytes. The leaf
+        // kernels check the actual address before using 64-byte stores.
+        v.reserve(n);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        // Only advise complete pages owned by this allocation. No dependency
+        // on the kernel granting the request.
+        const auto page = sysconf(_SC_PAGESIZE);
+        if (page > 0) {
+            const auto ptr = reinterpret_cast<std::uintptr_t>(v.data());
+            const auto begin = (ptr + page - 1) / page * page;
+            const auto end = (ptr + n * sizeof(block)) / page * page;
+            if (end > begin)
+                (void)madvise(reinterpret_cast<void*>(begin), end - begin, MADV_HUGEPAGE);
+        }
+#endif
+    }
+
     // K for a request: the next multiple of 128, at least 8192 so the noise
     // configuration has room for its partitions. Not tied to the distance
     // certificates, which cover K = 2^14, 2^16, ..., 2^26.
@@ -40,6 +70,14 @@ public:
             spin::SetupOptions{ setup(noise).mode, bankSeed })
         , mBlocks(encoder().make_workspace())
     {}
+
+    // Applies to the owned bank and persists across in-place refreshes.
+    void setBankedScratchPolicy(spin::BankedScratchPolicy policy) {
+        if (auto* owned = std::get_if<spin::PreparedEncoder>(&mEncoder))
+            owned->setBankedScratchPolicy(policy);
+        else
+            throw std::invalid_argument("Shared full SPIN encoders have no banked scratch policy");
+    }
 
     // Share a regular map across parties or workers. Each handle owns its scratch.
     explicit SpinCode(std::shared_ptr<const spin::PreparedEncoder> full)
@@ -76,6 +114,8 @@ public:
 
     // Transposed encoding in place: x holds 2K blocks; the first K receive the
     // result and the rest are unchanged.
+    auto reverseStream() { return encoder().reverse_stream(mBlocks); }
+
     void transpose(span<block> x) {
         encoder().transpose_inplace<block>(std::span<block>(x.data(), x.size()), mBlocks);
     }

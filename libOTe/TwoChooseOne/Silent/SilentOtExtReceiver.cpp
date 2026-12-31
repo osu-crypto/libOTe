@@ -1,3 +1,4 @@
+#include "libOTe/Tools/Spin/ReceiverHash.h"
 #include "libOTe/Tools/BlkAccCode/ChosenBaaVole.h"
 #include "libOTe/TwoChooseOne/Silent/SilentOtExtReceiver.h"
 #ifdef ENABLE_SILENTOT
@@ -338,6 +339,17 @@ namespace osuCrypto
 #endif
 		mC = {};
 		mA = {};
+#ifdef ENABLE_SPIN
+        if (mLpnMultType == MultType::Spin)
+        {
+            SpinCode::reserveExpansion(mA, mNoiseVecSize);
+#if defined(OC_ENABLE_VAES) && defined(ENABLE_AVX512)
+            // Give the stationary seed cache the same page hints as the output.
+            if (mNoiseDist == SdNoiseDistribution::Stationary && mNoiseVecSize >= SpinCode::streamBlocks(mNoiseDist))
+                SpinCode::reserveExpansion(std::get<1>(mGenVar).mShare, mNoiseVecSize);
+#endif
+        }
+#endif
 		mEncodeTemp = {};
 		mMalCheckOts = {};
 		mMalCheckChoice = {};
@@ -541,7 +553,30 @@ namespace osuCrypto
 		// Expand PPRF to generate sparse vector
 		// PPRF owns only the unpadded prefix. Retain the allocation for encoding.
 		mA.resize(mNumPartitions * mSizePer);
-		co_await gen().expand(chl, mA, mPprfFormat, true, mNumThreads, {});
+		bool clearedLeaves = false;
+#if defined(ENABLE_SPIN) && defined(ENABLE_AVX512) && defined(OC_ENABLE_VAES)
+		// The checks below require unmodified PPRF outputs. Compact regular
+		// trees have a separate store kernel and still need the full pass.
+		if (mLpnMultType == MultType::Spin && type == ChoiceBitPacking::True &&
+			mSecurityType == SilentSecType::SemiHonest && !mDebug)
+		{
+			clearedLeaves = mGenVar.index() == 0
+				? mPprfFormat == PprfOutputFormat::ByPhysicalIndex &&
+					mSizePer >= 16 && mSizePer == pprf::paddedDomain(mSizePer)
+				: mPprfFormat == PprfOutputFormat::ByTreeIndex;
+		}
+		if (clearedLeaves)
+		{
+			// Use the same streaming threshold as the sender.
+			const bool stream = mNoiseVecSize >= SpinCode::streamBlocks(mNoiseDist);
+			if (mGenVar.index() == 0)
+				co_await std::get<0>(mGenVar).expandImpl<true>(chl, mA, mPprfFormat, true, mNumThreads, {}, stream);
+			else
+				co_await std::get<1>(mGenVar).expandImpl<true>(chl, mA, mPprfFormat, true, mNumThreads, {}, stream);
+		}
+		else
+#endif
+			co_await gen().expand(chl, mA, mPprfFormat, true, mNumThreads, {});
 		mA.resize(mNoiseVecSize);
 
 		// Zero out any excess values beyond the noise vector size
@@ -581,7 +616,7 @@ namespace osuCrypto
 		// Apply compression to convert sparse to dense vector
 		if (mLpnMultType == MultType::BinaryBAA)
 			co_await chosenBaaSeed(false, prng, chl, mCodeSeed);
-		compress(type);
+		compressImpl(type, clearedLeaves);
 		setTimePoint("recver.expand.dualEncode");
 
 		// Clean up base correlations and resize to requested size
@@ -667,6 +702,11 @@ namespace osuCrypto
 #ifdef OC_ENABLE_VAES
 	namespace
 	{
+#if defined(ENABLE_SPIN) && defined(ENABLE_AVX512) && defined(ENABLE_BMI2) && (defined(__x86_64__) || defined(_M_X64))
+		using details::hashReceiverStreaming;
+
+#endif
+
 		// Each YMM register holds two received blocks. Extract their choice bits,
 		// clear those bits and compute AES(x) ^ x before writing either message.
 		OC_FORCEINLINE void hashReceiverVaes(const AES& aes, const block* input,
@@ -734,6 +774,16 @@ namespace osuCrypto
 			block mask = OneBlock ^ AllOneBlock;
 
 #ifdef OC_ENABLE_VAES
+#if defined(ENABLE_SPIN) && defined(ENABLE_AVX512) && defined(ENABLE_BMI2) && (defined(__x86_64__) || defined(_M_X64))
+			// Streaming a large, separate result avoids allocating the output in
+			// cache between batches. Keep in-place and small hashes on the YMM path.
+			if (mLpnMultType == MultType::Spin && mRequestNumOts >= SpinCode::streamBlocks(mNoiseDist) / 2 && m != r)
+			{
+				hashReceiverStreaming(mAesFixedKey, r, m, choices, mRequestNumOts);
+				setTimePoint("recver.expand.CopyHash");
+				return;
+			}
+#endif
 			i = mRequestNumOts / 16 * 16;
 			if (i)
 			{
@@ -802,6 +852,11 @@ namespace osuCrypto
 	// Compresses the sparse vector to generate dense vector
 	void SilentOtExtReceiver::compress(ChoiceBitPacking packing)
 	{
+		compressImpl(packing, false);
+	}
+
+	void SilentOtExtReceiver::compressImpl(ChoiceBitPacking packing, bool clearedLeaves)
+	{
 		if (packing != ChoiceBitPacking::False &&
 			packing != ChoiceBitPacking::True)
 			throw std::invalid_argument("Silent choice-bit packing not supported. " LOCATION);
@@ -816,34 +871,38 @@ namespace osuCrypto
 		{
 			// Zero out the LSB of mA to prepare for storing choice bits
 			block mask = OneBlock ^ AllOneBlock;
-			auto m8 = mNoiseVecSize / 8 * 8;
-			auto r = mA.data();
-
-			// Process in blocks of 8 for efficiency
-			for (u64 i = 0; i < m8; i += 8)
+			if (!clearedLeaves)
 			{
-				r[0] = r[0] & mask;
-				r[1] = r[1] & mask;
-				r[2] = r[2] & mask;
-				r[3] = r[3] & mask;
-				r[4] = r[4] & mask;
-				r[5] = r[5] & mask;
-				r[6] = r[6] & mask;
-				r[7] = r[7] & mask;
-				r += 8;
-			}
+				auto m8 = mNoiseVecSize / 8 * 8;
+				auto r = mA.data();
 
-			// Process any remaining values
-			for (u64 i = m8; i < mNoiseVecSize; ++i)
-			{
-				mA[i] = mA[i] & mask;
+				// Process in blocks of 8 for efficiency
+				for (u64 i = 0; i < m8; i += 8)
+				{
+					r[0] = r[0] & mask;
+					r[1] = r[1] & mask;
+					r[2] = r[2] & mask;
+					r[3] = r[3] & mask;
+					r[4] = r[4] & mask;
+					r[5] = r[5] & mask;
+					r[6] = r[6] & mask;
+					r[7] = r[7] & mask;
+					r += 8;
+				}
+
+				// Process any remaining values
+				for (u64 i = m8; i < mNoiseVecSize; ++i)
+				{
+					mA[i] = mA[i] & mask;
+				}
 			}
 
 			// Set the LSB of mA at noise points to be the choice bit
 			for (u64 i = 0; i < points.size(); ++i)
 			{
 				auto ci = mBaseC.size() ? block(mBaseC[i]) : OneBlock;
-				mA[points[i]] = mA[points[i]] | ci;
+				// Stationary corrections and base VOLE can set this bit again.
+				mA[points[i]] = (mA[points[i]] & mask) | ci;
 			}
 
 			setTimePoint("recver.expand.bitPacking");
